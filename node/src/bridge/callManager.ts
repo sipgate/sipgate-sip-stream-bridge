@@ -117,6 +117,8 @@ export interface CallSession {
   /** Wall-clock (ms) of the last outbound RTP packet — gates the keepalive pacer
    *  so it only fills genuine gaps and never doubles a live bot-audio frame. */
   lastRtpTxAt: number;
+  /** Wall-clock (ms) of the last voice packet from the WS backend, without the pacer's own silence. */
+  lastVoiceTxAt: number;
   /** SDP answer sent in 200 OK — reused for retransmission to avoid re-negotiation */
   sdpAnswer: string;
   /** Silence byte for the negotiated codec — used for NAT hole-punch and reconnect silence */
@@ -304,6 +306,20 @@ function parseContactTarget(uri: string): [string, number] {
   if (m) return [m[1], parseInt(m[2], 10)];
   const host = uri.match(/[@:]([a-zA-Z0-9._-]+)/)?.[1] ?? '127.0.0.1';
   return [host, 5060];
+}
+
+/** Without bot audio for this long (three packets), the call is in a pause and the pacer sends silence. */
+const VOICE_PAUSE_MS = 60;
+
+/**
+ * Whether the keepalive pacer should send a silence packet now.
+ *
+ * Bot audio is paced by a timer of its own (`makeDrain`), and its packets often leave 21-23 ms apart. If one tick
+ * without bot audio already counted as a gap, silence would go out between two voice packets in the middle of a word,
+ * and since every packet advances the RTP timestamp, all following audio would be shifted by 20 ms.
+ */
+export function keepaliveDue(now: number, lastVoiceTxAt: number, lastRtpTxAt: number): boolean {
+  return now - lastVoiceTxAt >= VOICE_PAUSE_MS && now - lastRtpTxAt >= 20;
 }
 
 // ── CallManager ───────────────────────────────────────────────────────────────
@@ -841,6 +857,7 @@ export class CallManager {
       silenceInterval: null,
       keepaliveInterval: null,
       lastRtpTxAt: 0,
+      lastVoiceTxAt: 0,
       sdpAnswer: sdpAnswerStr,
       silenceByte: rtp.silenceByte,
       wsStreamURL: streamURL,
@@ -923,7 +940,7 @@ export class CallManager {
         firstWsAudio = false;
       }
       this.metrics?.incRtpTx();
-      session.lastRtpTxAt = Date.now(); // bot audio fills this tick — keepalive stays quiet
+      session.lastRtpTxAt = session.lastVoiceTxAt = Date.now(); // bot audio fills this tick — keepalive stays quiet
       rtp.sendAudio(payload);
     });
     // Mark events from outbound drain → echo back to WS backend
@@ -964,7 +981,7 @@ export class CallManager {
     // gaps (idle audio or a GC stall) and never doubles a live bot-audio frame.
     session.keepaliveInterval = setInterval(() => {
       if (session.forwardRtp !== null || session.wsReconnecting) return; // those paths send their own RTP
-      if (Date.now() - session.lastRtpTxAt < 20) return; // bot audio is filling the tick
+      if (!keepaliveDue(Date.now(), session.lastVoiceTxAt, session.lastRtpTxAt)) return;
       this.metrics?.incRtpTx();
       session.lastRtpTxAt = Date.now();
       session.rtp.sendAudio(Buffer.alloc(160, session.silenceByte));
@@ -1196,7 +1213,7 @@ export class CallManager {
         // Re-wire WS audio → RTP (old ws.onAudio listeners are on the dead socket and won't fire)
         newWs.onAudio((payload) => {
           this.metrics?.incRtpTx();
-          session.lastRtpTxAt = Date.now(); // keep the keepalive pacer quiet while bot audio flows
+          session.lastRtpTxAt = session.lastVoiceTxAt = Date.now(); // keep the keepalive pacer quiet while bot audio flows
           session.rtp.sendAudio(payload);
         });
 

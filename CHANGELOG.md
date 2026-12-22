@@ -35,6 +35,13 @@ derived view; if the two diverge, the CHANGELOG wins.
 
 ### Fixed
 
+- **Node: choppy bot audio.** The outbound-RTP keepalive pacer treated a single
+  tick without bot audio as a gap. Bot packets are paced by a separate timer and
+  often leave 21-23 ms apart, so silence packets were inserted in the middle of
+  speech, and each one shifted the following audio by 20 ms. The pacer now waits
+  for 60 ms without bot audio before it fills the pause, and then keeps sending
+  every 20 ms as before, so the NAT pinhole stays open.
+
 - **Node: no inbound audio behind NAT** (e.g. a Docker bridge network whose
   auto-detected SDP IP is unroutable). The Node data plane sent only a single
   outbound RTP hole-punch packet at answer, so the NAT pinhole was not held open
